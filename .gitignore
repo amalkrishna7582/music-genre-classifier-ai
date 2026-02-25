@@ -41,3 +41,12 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Dataset folders
+Data/
+dataset/
+
+# Audio & image files
+*.wav
+*.mp3
+*.png
