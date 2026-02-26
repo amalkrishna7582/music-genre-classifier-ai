@@ -18,9 +18,10 @@ from typing import Optional
 import numpy as np
 import pickle
 import joblib
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS
 from werkzeug.utils import secure_filename
+from flask_socketio import SocketIO
 
 from feature_extraction import extract_features
 from config import MODEL_PATH, LABEL_ENCODER_PATH
@@ -36,6 +37,9 @@ ALLOWED_EXTENSIONS = {"wav", "mp3"}
 model = None
 scaler = None
 label_encoder = None
+
+# Socket.IO server (async_mode uses eventlet by default when available)
+socketio = SocketIO(cors_allowed_origins="*", async_mode="eventlet")
 
 
 def allowed_file(filename: str) -> bool:
@@ -70,9 +74,16 @@ def load_artifacts() -> None:
 
 
 def create_app() -> Flask:
-    """Application factory for the Flask API."""
-    app = Flask(__name__)
+    """Application factory for the Flask API and web UI."""
+    app = Flask(
+        __name__,
+        template_folder="templates",
+        static_folder="static",
+    )
     CORS(app)
+
+    # Initialize Socket.IO with the Flask app
+    socketio.init_app(app)
 
     # Load artifacts at startup
     try:
@@ -83,8 +94,9 @@ def create_app() -> Flask:
         # We still start the app; /predict will return 500 if artifacts are missing
 
     @app.route("/", methods=["GET"])
-    def healthcheck():
-        return "Music Genre Classification API Running", 200
+    def index():
+        """Serve the frontend UI."""
+        return render_template("index.html")
 
     @app.route("/predict", methods=["POST"])
     def predict():
@@ -135,23 +147,53 @@ def create_app() -> Flask:
 
             # Predict per segment
             segment_preds = model.predict(X_scaled)
+            # If a Socket.IO client provided its sid, emit progress updates to that client
+            sid = request.form.get("sid") or request.args.get("sid")
+
+            # Emit progress per segment so the frontend can update in realtime
+            total = int(len(segment_preds))
+            for i in range(total):
+                partial = list(segment_preds[: i + 1])
+                partial_counts = Counter(partial)
+                maj_label, maj_count = partial_counts.most_common(1)[0]
+                segments_analyzed = int(i + 1)
+                confidence = round(maj_count * 100.0 / segments_analyzed, 2)
+                predicted_genre = label_encoder.inverse_transform([maj_label])[0]
+
+                progress_payload = {
+                    "predicted_genre": predicted_genre,
+                    "confidence": confidence,
+                    "segments_analyzed": segments_analyzed,
+                    "total_segments": total,
+                }
+
+                if sid:
+                    try:
+                        socketio.emit("prediction_progress", progress_payload, room=sid)
+                    except Exception:
+                        # If emit fails, continue silently — REST response will still be returned
+                        pass
+
+            # Final aggregated result (majority over all segments)
             counts = Counter(segment_preds)
             majority_label, majority_count = counts.most_common(1)[0]
-
             segments_analyzed = int(len(segment_preds))
             confidence = round(majority_count * 100.0 / segments_analyzed, 2)
             predicted_genre = label_encoder.inverse_transform([majority_label])[0]
 
-            return (
-                jsonify(
-                    {
-                        "predicted_genre": predicted_genre,
-                        "confidence": confidence,
-                        "segments_analyzed": segments_analyzed,
-                    }
-                ),
-                200,
-            )
+            final_payload = {
+                "predicted_genre": predicted_genre,
+                "confidence": confidence,
+                "segments_analyzed": segments_analyzed,
+            }
+
+            if sid:
+                try:
+                    socketio.emit("prediction_result", final_payload, room=sid)
+                except Exception:
+                    pass
+
+            return (jsonify(final_payload), 200)
 
         except Exception as e:
             return (
@@ -171,5 +213,6 @@ def create_app() -> Flask:
 if __name__ == "__main__":
     # Run development server; for production use a WSGI server (e.g. gunicorn, uwsgi).
     flask_app = create_app()
-    flask_app.run(host="0.0.0.0", port=5000, debug=False)
+    # Use Socket.IO runner so websocket support is enabled (eventlet/gevent)
+    socketio.run(flask_app, host="0.0.0.0", port=5000, debug=False)
 
